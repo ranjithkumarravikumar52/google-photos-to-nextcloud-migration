@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SOURCE_DIR="Google Fotos"
-DEST_DIR="nextcloud"
+SOURCE_DIR="/mnt/c/Users/Ranjith/Downloads/photos-dump/takeout"
+DEST_DIR="/mnt/c/Users/Ranjith/Downloads/photos-dump/nextcloud"
 
 # Ensure deps
-command -v exiftool >/dev/null || { echo "Install exiftool"; exit 1; }
-command -v jq >/dev/null || { echo "Install jq"; exit 1; }
+for cmd in exiftool jq file; do
+  command -v $cmd >/dev/null || { echo "Install $cmd"; exit 1; }
+done
 
 set_exif_date_all() {
   local f="$1" date="$2"
-  # For photos: set all three; for videos, CreateDate/MediaCreateDate matter too
   exiftool -overwrite_original \
     "-DateTimeOriginal=${date}" \
     "-CreateDate=${date}" \
@@ -35,6 +35,37 @@ extract_date_from_filename() {
     echo "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} 00:00:00"; return
   fi
   echo ""
+}
+
+fix_extension_if_needed() {
+  local f="$1"
+  local mime expected ext newext
+  ext="${f##*.}"
+  mime=$(file --mime-type -b "$f")
+
+  case "$mime" in
+    image/jpeg) expected="jpg" ;;
+    image/png) expected="png" ;;
+    image/gif) expected="gif" ;;
+    image/tiff) expected="tif" ;;
+    image/heic|image/heif) expected="heic" ;;
+    video/mp4) expected="mp4" ;;
+    video/quicktime) expected="mov" ;;
+    video/x-msvideo) expected="avi" ;;
+    video/mpeg) expected="mpg" ;;
+    video/3gpp) expected="3gp" ;;
+    *) expected="$ext" ;; # unknown, leave it
+  esac
+
+  newext="$expected"
+  if [[ "$expected" != "$ext" ]]; then
+    local newf="${f%.*}.$newext"
+    mv -- "$f" "$newf"
+    echo "Renamed extension: $f -> $newf"
+    echo "$newf"
+    return
+  fi
+  echo "$f"
 }
 
 move_file() {
@@ -64,7 +95,10 @@ find "$SOURCE_DIR" -type f \( \
   -iname '*.mp4' -o -iname '*.mov' -o -iname '*.m4v' -o -iname '*.avi' -o -iname '*.mpg' -o -iname '*.3gp' \
 \) -print0 |
 while IFS= read -r -d '' FILE; do
-  echo "$FILE"
+  echo "Processing: $FILE"
+
+  # Fix wrong extension if needed
+  FILE=$(fix_extension_if_needed "$FILE")
 
   # 1) Try EXIF → YEAR/MONTH
   YEAR=$(exiftool -s3 -d '%Y' -DateTimeOriginal "$FILE")
@@ -80,18 +114,16 @@ while IFS= read -r -d '' FILE; do
     fi
   fi
 
-  # 3) If still missing, check JSON sidecar (try timestamp first, then formatted)
-  if [[ -z "$YEAR" || -z "$MONTH" || "$YEAR" == 00* || "$MONTH" == 00* || "$YEAR" -lt 2000 || "$YEAR" -gt 2025 ]]; then
+  # 3) If still missing, check JSON sidecar
+  if [[ -z "$YEAR" || -z "$MONTH" || "$YEAR" -lt 2000 || "$YEAR" -gt 2025 || "$MONTH" == 00* ]]; then
     filename="$(basename "$FILE")"
     dir="$(dirname "$FILE")"
     json_file="$(find "$dir" -maxdepth 1 -type f -name "${filename}*.json" -print -quit)"
     if [[ -n "$json_file" ]]; then
-      # prefer numeric timestamp if present
       ts=$(jq -r '.photoTakenTime.timestamp // empty' "$json_file")
       if [[ -n "$ts" && "$ts" != "null" ]]; then
         date=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S')
       else
-        # fallback to locale-formatted field (adjust parsing if needed)
         date=$(jq -r '.photoTakenTime.formatted // empty' "$json_file")
         [[ -n "$date" ]] && date=$(date -u -d "$date" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
       fi
